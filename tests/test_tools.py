@@ -237,3 +237,24 @@ def test_bowtie2_map_reports_downstream_failure(monkeypatch, tmp_path):
     msg = str(exc.value)
     assert "samtools sort exited with status 1" in msg
     assert "No space left on device" in msg
+
+OVERLAPPING_VCF = """\
+##fileformat=VCFv4.2
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO
+segA\t10\t.\tATG\tA\t50\tPASS\tDP=20
+segA\t12\t.\tG\tC\t50\tPASS\tDP=20
+segA\t13\t.\tT\tA\t50\tPASS\tDP=20
+segA\t20\t.\tACG\tA\t10\tDP_filter\tDP=1
+segA\t21\t.\tC\tT\t50\tPASS\tDP=20
+segB\t10\t.\tA\tG\t50\tPASS\tDP=20
+"""
+
+
+def test_count_variants_skips_overlapping_records(tmp_path):
+    vcf = tmp_path / "overlap.vcf"
+    vcf.write_text(OVERLAPPING_VCF)
+    # segA:10 ATG->A spans 10..12 (1 indel) -> segA:12 G->C is skipped.
+    # segA:13 T->A is adjacent, not overlapping (1 SNP).
+    # segA:20 ACG->A is filtered out, so it does not block segA:21 C->T (1 SNP).
+    # segB:10 A->G is on a new contig (1 SNP).
+    assert tools.count_variants(vcf) == tools.VariantCounts(snps=3, indels=1)
