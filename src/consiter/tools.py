@@ -38,23 +38,37 @@ class VariantCounts:
     indels: int
 
 def count_variants(vcf: Path) -> VariantCounts:
-    """Count passing SNPs and indels in a VCF (plain or gzipped)."""
+    """Count passing, non-overlapping SNPs and indels in a VCF (plain or gzipped).
+
+    Matches the overlap rule used by ``bcftools consensus`` (default) and GATK
+    ``FastaAlternateReferenceMaker``: once a passing variant spanning
+    ``[pos, pos + len(ref) - 1]`` is accepted, any subsequent record on the same
+    contig with ``pos <= last_end`` is skipped.
+    """
     with open(vcf, "rb") as fh:
         gzipped = fh.read(2) == b"\x1f\x8b"
     opener = gzip.open if gzipped else open
     snps = indels = 0
+    last_chrom: str | None = None
+    last_end = 0
     with opener(vcf, "rt", encoding="utf-8") as fh:
         for line in fh:
             if line.startswith("#") or not line.strip():
                 continue
             fields = line.split("\t")
-            ref, alt, flt = fields[3], fields[4], fields[6]
+            chrom, pos, ref, alt, flt = fields[0], int(fields[1]), fields[3], fields[4], fields[6]
             if flt not in ("PASS", ".") or alt == ".":
                 continue
             allele = alt.split(",")[0]
-            if len(ref) == len(allele) == 1:
+            if allele == ref:
+                continue
+            if chrom == last_chrom and pos <= last_end:
+                continue
+            last_chrom = chrom
+            last_end = pos + len(ref) - 1
+            if len(ref) == len(allele):
                 snps += 1
-            elif len(ref) != len(allele):
+            else:
                 indels += 1
     return VariantCounts(snps=snps, indels=indels)
 
