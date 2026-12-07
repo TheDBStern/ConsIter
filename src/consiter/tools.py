@@ -52,9 +52,9 @@ def count_variants(vcf: Path) -> VariantCounts:
             if flt not in ("PASS", ".") or alt == ".":
                 continue
             allele = alt.split(",")[0]
-            if len(ref) == len(allele):
+            if len(ref) == len(allele) == 1:
                 snps += 1
-            else:
+            elif len(ref) != len(allele):
                 indels += 1
     return VariantCounts(snps=snps, indels=indels)
 
