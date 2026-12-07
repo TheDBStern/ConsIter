@@ -1,3 +1,4 @@
+import gzip
 import os
 import sys
 
@@ -78,12 +79,56 @@ def test_variant_filtration_uses_min_depth_and_no_sor(monkeypatch, tmp_path):
     assert any("FS" in e for e in exprs)
 
 
+SAMPLE_VCF = """\
+##fileformat=VCFv4.2
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO
+segA\t10\t.\tA\tG\t50\tPASS\tDP=20
+segA\t20\t.\tC\tT\t50\t.\tDP=20
+segA\t30\t.\tG\tGTA\t50\tPASS\tDP=20
+segA\t40\t.\tACGT\tA\t50\t.\tDP=20
+segA\t50\t.\tA\tT,G\t50\tPASS\tDP=20
+segA\t60\t.\tA\tC\t10\tDP_filter\tDP=1
+segA\t70\t.\tAT\tA\t10\tFS_filter\tDP=20
+segA\t80\t.\tG\t.\t50\tPASS\tDP=20
+"""
+
+
+def test_count_variants_plain_vcf(tmp_path):
+    vcf = tmp_path / "variants.vcf"
+    vcf.write_text(SAMPLE_VCF)
+    # Passing: 3 SNPs (pos 10, 20, 50) and 2 indels (pos 30 insertion, pos 40 deletion).
+    # Ignored: filtered records (pos 60, 70) and non-variant record (pos 80).
+    assert tools.count_variants(vcf) == tools.VariantCounts(snps=3, indels=2)
+
+
+def test_count_variants_gzipped_vcf(tmp_path):
+    vcf_gz = tmp_path / "variants.vcf.gz"
+    with gzip.open(vcf_gz, "wt", encoding="utf-8") as fh:
+        fh.write(SAMPLE_VCF)
+    assert tools.count_variants(vcf_gz) == tools.VariantCounts(snps=3, indels=2)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n",
+        "",
+    ],
+)
+def test_count_variants_empty_vcf(tmp_path, text):
+    vcf = tmp_path / "empty.vcf"
+    vcf.write_text(text)
+    assert tools.count_variants(vcf) == tools.VariantCounts(snps=0, indels=0)
+
+
 def test_bcftools_consensus_gates_on_the_call_depth(monkeypatch, tmp_path):
     calls = []
     monkeypatch.setattr(tools, "run", lambda cmd, log, stdout=None: calls.append(cmd))
-    tools.bcftools_consensus(tmp_path / "r.fa", tmp_path / "in.bam", tmp_path / "out.fa", 2, 1,
-                             tmp_path / "bcf.log")  # fmt: skip
+    monkeypatch.setattr(tools, "count_variants", lambda vcf: tools.VariantCounts(4, 1))
+    counts = tools.bcftools_consensus(tmp_path / "r.fa", tmp_path / "in.bam", tmp_path / "out.fa",
+                                      2, 1, tmp_path / "bcf.log")  # fmt: skip
 
+    assert counts == tools.VariantCounts(snps=4, indels=1)
     programs = [(cmd[0], cmd[1]) for cmd in calls]
     assert programs == [
         ("samtools", "faidx"), ("bcftools", "mpileup"), ("bcftools", "call"),
@@ -100,8 +145,10 @@ def test_bcftools_consensus_gates_on_the_call_depth(monkeypatch, tmp_path):
 def test_bcftools_consensus_snps_only(monkeypatch, tmp_path):
     calls = []
     monkeypatch.setattr(tools, "run", lambda cmd, log, stdout=None: calls.append(cmd))
-    tools.bcftools_consensus(tmp_path / "r.fa", tmp_path / "in.bam", tmp_path / "out.fa", 5, 2,
-                             tmp_path / "bcf.log", snps_only=True)  # fmt: skip
+    monkeypatch.setattr(tools, "count_variants", lambda vcf: tools.VariantCounts(2, 0))
+    counts = tools.bcftools_consensus(tmp_path / "r.fa", tmp_path / "in.bam", tmp_path / "out.fa",
+                                      5, 2, tmp_path / "bcf.log", snps_only=True)  # fmt: skip
+    assert counts == tools.VariantCounts(snps=2, indels=0)
     view = next(cmd for cmd in calls if cmd[1] == "view")
     assert view[view.index("-V") + 1] == "indels"
     assert "--ploidy" not in next(cmd for cmd in calls if cmd[1] == "call")  # diploid by default
