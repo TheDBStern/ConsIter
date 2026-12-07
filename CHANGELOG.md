@@ -6,6 +6,10 @@ All notable changes to consiter are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- `<name>.iterations.tsv`, now writes out the number of SNPs and indels applied
+   in each iteration. The info also printed to the screen
+
 ## [0.2.0] - 2026-11-17
 
 First packaged release. `ConsIter.py` is replaced by the installable `consiter`
