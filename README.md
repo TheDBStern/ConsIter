@@ -64,7 +64,7 @@ This tool only works with **paired-end (PE) reads**.
 - `<name>.consensus.fa`: updated reference with low-coverage bases masked; sequence names match the input reference.
 - `<name>.consensus.sample_name.fa`: the same sequences, named `<name>|<reference sequence name>`.
 - `<name>.bt2.rmdup.bam` (and `.bai`): the reads aligned to the updated reference, with duplicates removed unless `--no-dedup` was given (the file name does not change).
-- `<name>.iterations.tsv`: one row per iteration — alignment rate, duplicate fraction, mean depth, coverage breadth at `--min-cov`, bases below `--min-cov`, a hash of the reference, whether the consensus was changed this round, and why the loop stopped. It is rewritten after every iteration, so it is there to inspect even if a later step fails.
+- `<name>.iterations.tsv`: one row per iteration — alignment rate, duplicate fraction, mean depth, coverage breadth at `--min-cov`, bases below `--min-cov`, a hash of the reference, the SNPs and indels applied this round, whether the consensus was changed this round, and why the loop stopped. A substitution of several bases counts as one SNP per changed base. No round follows the last row, so the SNP, indel and change columns are blank there. It is rewritten after every iteration, so it is there to inspect even if a later step fails.
 
 **Note**-- Consensus sequences that are mostly `N` will still have a high alignment rate. consiter warns when coverage is too thin to iterate from, when the duplicate fraction suggests an amplicon library, and when more than half the output is masked.
 

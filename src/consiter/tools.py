@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-import re
 import gzip
+import logging
+import re
 import shlex
 import shutil
 import subprocess
@@ -12,6 +13,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from consiter.fasta import low_coverage_intervals
+
+logger = logging.getLogger("consiter")
 
 REQUIRED_PROGRAMS = ("bowtie2", "bowtie2-build", "samtools", "gatk", "bedtools")
 # Only needed for --caller bcftools, so it is checked for separately.
@@ -31,46 +34,206 @@ VARIANT_FILTERS = {
 class ToolError(RuntimeError):
     """An external program exited with a non-zero status."""
 
+
 @dataclass(frozen=True)
 class VariantCounts:
-    """Number of passing SNPs and indels applied in one consensus round."""
+    """Changes applied to the reference in one consensus round.
+
+    ``snps`` counts substituted bases (a multi-base substitution counts once per
+    changed base); ``indels`` counts records that change the sequence length.
+    """
+
     snps: int
     indels: int
 
-def count_variants(vcf: Path) -> VariantCounts:
-    """Count passing, non-overlapping SNPs and indels in a VCF (plain or gzipped).
 
-    Matches the overlap rule used by ``bcftools consensus`` (default) and GATK
-    ``FastaAlternateReferenceMaker``: once a passing variant spanning
-    ``[pos, pos + len(ref) - 1]`` is accepted, any subsequent record on the same
-    contig with ``pos <= last_end`` is skipped.
+def _is_symbolic(allele: str) -> bool:
+    """htsjdk's rule for a symbolic allele: ``<ID>``, a breakend, or a single breakend."""
+    return len(allele) > 1 and (
+        allele[0] in "<." or allele[-1] in ">." or "[" in allele or "]" in allele
+    )
+
+
+@dataclass(frozen=True)
+class _Record:
+    chrom: str
+    pos: int
+    ref: str
+    alts: list[str]
+    filtered: bool
+    end: int | None  # INFO/END, which sets the span of a symbolic allele
+
+
+def _vcf_records(vcf: Path):
+    """Yield each record of a plain or gzipped VCF.
+
+    Lines that cannot be parsed are skipped with a warning: the counts are a log
+    statistic, and a bad line should not fail an iteration whose consensus is built.
     """
     with open(vcf, "rb") as fh:
         gzipped = fh.read(2) == b"\x1f\x8b"
     opener = gzip.open if gzipped else open
-    snps = indels = 0
-    last_chrom: str | None = None
-    last_end = 0
-    with opener(vcf, "rt", encoding="utf-8") as fh:
-        for line in fh:
+    with opener(vcf, "rt", encoding="utf-8", errors="replace") as fh:
+        for n, line in enumerate(fh, 1):
             if line.startswith("#") or not line.strip():
                 continue
-            fields = line.split("\t")
-            chrom, pos, ref, alt, flt = fields[0], int(fields[1]), fields[3], fields[4], fields[6]
-            if flt not in ("PASS", ".") or alt == ".":
+            fields = line.rstrip("\r\n").split("\t")
+            try:
+                if len(fields) < 8:
+                    raise ValueError(f"{len(fields)} fields")
+                pos = int(fields[1])
+                end = next(
+                    (int(kv[4:]) for kv in fields[7].split(";") if kv.startswith("END=")), None
+                )
+            except ValueError as err:
+                logger.warning("Skipping unreadable line %d of %s (%s)", n, vcf, err)
                 continue
-            allele = alt.split(",")[0]
-            if allele == ref:
-                continue
-            if chrom == last_chrom and pos <= last_end:
-                continue
-            last_chrom = chrom
-            last_end = pos + len(ref) - 1
-            if len(ref) == len(allele):
-                snps += 1
+            alt = fields[4]
+            yield _Record(
+                chrom=fields[0],
+                pos=pos,
+                ref=fields[3],
+                alts=[] if alt in (".", "") else alt.split(","),
+                filtered=fields[6] not in ("PASS", "."),
+                end=end,
+            )
+
+
+def _gatk_replacement(ref: str, alts: list[str]) -> str | None:
+    """What FastaAlternateReferenceMaker writes in place of ``ref``, or None if it skips the record.
+
+    FARM applies only htsjdk SNPs (every allele one base; it writes the first ALT that
+    is neither symbolic nor ``*``) and biallelic simple indels (one allele a single
+    base, first bases equal). MNPs, complex and mixed records are left unapplied.
+    """
+    kinds = set()
+    for alt in alts:
+        if _is_symbolic(alt):
+            kinds.add("symbolic")
+        elif len(alt) == len(ref):
+            kinds.add("snp" if len(alt) == 1 else "mnp")
+        else:
+            kinds.add("indel")
+    if kinds == {"snp"}:
+        # A record whose only ALT is "*" makes FARM fail, so it never needs counting.
+        return next((a for a in alts if a != "*"), None)
+    if kinds == {"indel"} and len(alts) == 1:
+        alt = alts[0]
+        if alt[0] == ref[0] and 1 in (len(ref), len(alt)):
+            return alt
+    return None
+
+
+def _gatk_applied(records):
+    """FARM walks the reference: it skips filtered records, applies the first record it
+    can at a position, and skips every position a deletion removed."""
+    last_chrom: str | None = None
+    last_end = 0
+    for rec in records:
+        if rec.filtered:
+            continue
+        new = _gatk_replacement(rec.ref, rec.alts)
+        if new is None or (rec.chrom == last_chrom and rec.pos <= last_end):
+            continue
+        last_chrom, last_end = rec.chrom, rec.pos + len(rec.ref) - 1
+        yield rec.chrom, rec.pos, len(rec.ref), rec.ref, new
+
+
+def _htslib_indel(ref: str, alt: str) -> tuple[bool, int]:
+    """Whether htslib's ``bcf_set_variant_type`` calls REF>ALT an indel, and its ``var->n``.
+
+    Only what ``bcftools consensus`` needs for its overlap rule: symbolic alleles,
+    breakends and ``*`` are not indels.
+    """
+    if alt == "*" or alt[0] in "<[]" or (len(ref) == 1 and len(alt) == 1):
+        return False, 0
+    up_ref, up_alt = ref.upper(), alt.upper()
+    r = a = 0
+    while r < len(up_ref) and a < len(up_alt) and up_ref[r] == up_alt[a]:
+        r += 1
+        a += 1
+    if r == len(up_ref) or a == len(up_alt):  # one allele is a prefix of the other
+        if r == len(up_ref) and a == len(up_alt):
+            return False, 0
+        return not (a < len(up_alt) and up_alt[-1] in "[]"), len(alt) - len(ref)
+    re, ae = len(up_ref) - 1, len(up_alt) - 1
+    if up_alt[ae] in "[]":
+        return False, 0
+    while re > r and ae > a and up_ref[re] == up_alt[ae]:
+        re -= 1
+        ae -= 1
+    if ae == a:
+        if re == r:
+            return False, 1  # SNP
+        return up_ref[re] == up_alt[ae], -(re - r)
+    if re == r:
+        return up_ref[re] == up_alt[ae], ae - a
+    return False, 0  # MNP or other
+
+
+def _bcftools_applied(records):
+    """``bcftools consensus`` (1.25, no ``-s``) applies the first ALT of every record,
+    whatever its FILTER, writing ``*`` literally and ``<DEL>`` over its END. A record
+    that starts inside the last applied one is skipped, except an indel (by htslib's
+    classification) whose padding base is the last base of the previous record, unless
+    the previous record was an insertion. ``<*>``/``<NON_REF>`` blocks apply nothing
+    but keep later records out of their span."""
+    chrom: str | None = None
+    frozen = 0  # last reference position written
+    prev_insertion = False
+    for rec in records:
+        if not rec.alts:
+            continue
+        alt = rec.alts[0]
+        symbol = alt.upper() if alt.startswith("<") else None
+        if symbol not in (None, "<DEL>", "<*>", "<NON_REF>"):
+            continue  # bcftools consensus exits with an error on other symbolic alleles
+        ref_len = rec.end - rec.pos + 1 if symbol and rec.end is not None else len(rec.ref)
+        if rec.chrom != chrom:
+            chrom, frozen = rec.chrom, 0
+        if rec.pos <= frozen:
+            if symbol == "<DEL>":
+                trim_beg, var_len = True, 1 - ref_len
             else:
-                indels += 1
+                is_indel, var_len = _htslib_indel(rec.ref, alt)
+                trim_beg = is_indel and rec.ref[0] == alt[0]
+            if rec.pos < frozen or not trim_beg or var_len == 0 or prev_insertion:
+                continue
+        if symbol in ("<*>", "<NON_REF>"):
+            frozen = max(frozen, rec.pos + ref_len - 1)
+            continue
+        new = rec.ref[0] if symbol == "<DEL>" else alt
+        prev_insertion = len(new) > ref_len
+        frozen = rec.pos + ref_len - 1
+        yield rec.chrom, rec.pos, ref_len, rec.ref, new
+
+
+def applied_records(vcf: Path, tool: str = "gatk"):
+    """Yield ``(chrom, pos, ref_len, ref, new)`` for each record ``tool`` applies from ``vcf``.
+
+    ``tool`` is ``"gatk"`` (FastaAlternateReferenceMaker) or ``"bcftools"`` (``bcftools
+    consensus``). The rules mirror GATK 4.6.2 and bcftools 1.25 and were checked
+    against both on edge cases (overlaps, duplicate positions, MNPs, complex,
+    multi-allelic, filtered, ``*`` and symbolic records). The VCF must be sorted, as
+    both tools require.
+    """
+    if tool == "gatk":
+        return _gatk_applied(_vcf_records(vcf))
+    if tool == "bcftools":
+        return _bcftools_applied(_vcf_records(vcf))
+    raise ValueError(f"unknown consensus tool: {tool}")
+
+
+def count_variants(vcf: Path, tool: str = "gatk") -> VariantCounts:
+    """Count the SNPs and indels that ``tool`` applies when it builds a consensus from ``vcf``."""
+    snps = indels = 0
+    for _, _, ref_len, ref, new in applied_records(vcf, tool):
+        if len(new) != ref_len:
+            indels += 1
+        else:
+            snps += sum(a != b for a, b in zip(ref.upper(), new.upper(), strict=False))
     return VariantCounts(snps=snps, indels=indels)
+
 
 def missing_programs(programs: Sequence[str] = REQUIRED_PROGRAMS) -> list[str]:
     """Return the programs that are not on ``PATH``."""
@@ -344,7 +507,7 @@ def bcftools_consensus(
     run(["bcftools", "index", passing], log.with_suffix(".index.log"))
     run(["bcftools", "consensus", "-f", ref, "-o", out_fasta, passing],
         log.with_suffix(".consensus.log"))  # fmt: skip
-    return count_variants(passing)
+    return count_variants(passing, "bcftools")
 
 
 @dataclass(frozen=True)

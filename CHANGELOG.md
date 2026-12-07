@@ -7,8 +7,9 @@ All notable changes to consiter are documented here. The format follows
 ## [Unreleased]
 
 ### Added
-- `<name>.iterations.tsv`, now writes out the number of SNPs and indels applied
-   in each iteration. The info also printed to the screen
+- `<name>.iterations.tsv` has `snps_applied` and `indels_applied` columns: the
+  SNPs and indels applied to the reference in each iteration. The log reports
+  them too. A substitution of several bases counts as one SNP per changed base.
 
 ## [0.2.0] - 2026-11-17
 

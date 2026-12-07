@@ -96,7 +96,8 @@ class FakeTools:
     def _variant_counts(self):
         return self.variant_counts.pop(0) if self.variant_counts else tools.VariantCounts(0, 0)
 
-    def count_variants(self, vcf):
+    def count_variants(self, vcf, tool):
+        assert tool == "gatk"  # bcftools_consensus counts its own
         return self._variant_counts()
 
     def alternate_reference(self, ref, vcf, out, xmx, log):

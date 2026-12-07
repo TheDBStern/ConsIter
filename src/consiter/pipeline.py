@@ -225,7 +225,7 @@ def _gatk_reference(
         tools.select_snps(ref, filt, snps, cfg.xmx, logs / f"iter{i}.select.log")
         filt = snps
     tools.alternate_reference(ref, filt, raw, cfg.xmx, logs / f"iter{i}.altref.log")
-    return tools.count_variants(filt)
+    return tools.count_variants(filt, "gatk")
 
 
 def _finalize(
