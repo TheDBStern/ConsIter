@@ -30,6 +30,32 @@ VARIANT_FILTERS = {
 class ToolError(RuntimeError):
     """An external program exited with a non-zero status."""
 
+@dataclass(frozen=True)
+class VariantCounts:
+    """Number of passing SNPs and indels applied in one consensus round."""
+    snps: int
+    indels: int
+
+def count_variants(vcf: Path) -> VariantCounts:
+    """Count passing SNPs and indels in a VCF (plain or gzipped)."""
+    with open(vcf, "rb") as fh:
+        gzipped = fh.read(2) == b"\x1f\x8b"
+    opener = gzip.open if gzipped else open
+    snps = indels = 0
+    with opener(vcf, "rt", encoding="utf-8") as fh:
+        for line in fh:
+            if line.startswith("#") or not line.strip():
+                continue
+            fields = line.split("\t")
+            ref, alt, flt = fields[3], fields[4], fields[6]
+            if flt not in ("PASS", ".") or alt == ".":
+                continue
+            allele = alt.split(",")[0]
+            if len(ref) == len(allele):
+                snps += 1
+            else:
+                indels += 1
+    return VariantCounts(snps=snps, indels=indels)
 
 def missing_programs(programs: Sequence[str] = REQUIRED_PROGRAMS) -> list[str]:
     """Return the programs that are not on ``PATH``."""
@@ -273,7 +299,7 @@ def bcftools_consensus(
     log: Path,
     *,
     snps_only: bool = False,
-) -> None:
+) -> VariantCounts:
     """Call variants from the pileup and apply the passing ones to ``ref``.
 
     A pileup alternative to ``haplotype_caller`` + ``variant_filtration`` +
@@ -303,6 +329,7 @@ def bcftools_consensus(
     run(["bcftools", "index", passing], log.with_suffix(".index.log"))
     run(["bcftools", "consensus", "-f", ref, "-o", out_fasta, passing],
         log.with_suffix(".consensus.log"))  # fmt: skip
+    return count_variants(passing)
 
 
 @dataclass(frozen=True)
