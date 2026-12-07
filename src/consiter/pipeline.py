@@ -26,7 +26,7 @@ log = logging.getLogger("consiter")
 
 ITERATION_COLUMNS = (
     "iteration", "alignment_rate", "duplicate_fraction", "mean_depth", "breadth",
-    "masked_bases", "ref_hash", "changed", "stop_reason",
+    "masked_bases", "ref_hash", "snps_applied", "indels_applied", "changed", "stop_reason",
 )  # fmt: skip
 
 LOW_BREADTH = 0.05
@@ -162,8 +162,10 @@ def run(cfg: Config) -> Outputs:
             log.info("Reached the maximum of %d consensus rounds; stopping", cfg.max_iter)
             break
 
-        new_ref = _next_reference(cfg, i, ref, bam, names, work, logs)
+        new_ref, counts = _next_reference(cfg, i, ref, bam, names, work, logs)
         new_hash = sequence_hash(new_ref)
+        rows[-1]["snps_applied"] = counts.snps
+        rows[-1]["indels_applied"] = counts.indels
         rows[-1]["changed"] = int(new_hash != ref_hash)
         _write_iterations(tsv, rows)
         if cfg.stop in ("both", "consensus"):
@@ -187,26 +189,27 @@ def run(cfg: Config) -> Outputs:
 
 def _next_reference(
     cfg: Config, i: int, ref: Path, bam: Path, names: list[str], work: Path, logs: Path
-) -> Path:
+) -> tuple[Path, tools.VariantCounts]:
     """Call variants against ``ref`` and apply the passing ones to make the next reference."""
     log.info("Iteration %d: calling variants with %s", i, cfg.caller)
     raw = work / f"consensus.iter{i}.tmpnames.fa"
     if cfg.caller == "bcftools":
-        tools.bcftools_consensus(
+        counts = tools.bcftools_consensus(
             ref, bam, raw, cfg.call_min_cov, cfg.ploidy, logs / f"iter{i}.bcftools.log",
             snps_only=cfg.no_indel,
         )  # fmt: skip
     else:
-        _gatk_reference(cfg, i, ref, bam, raw, work, logs)
+        counts = _gatk_reference(cfg, i, ref, bam, raw, work, logs)
+    log.info("Iteration %d: applied %d SNPs and %d indels", i, counts.snps, counts.indels)
     log.info("Iteration %d: generating updated reference", i)
     new_ref = work / f"ref.iter{i + 1}.fa"
     rename_headers(raw, new_ref, names)
-    return new_ref
+    return new_ref, counts
 
 
 def _gatk_reference(
     cfg: Config, i: int, ref: Path, bam: Path, raw: Path, work: Path, logs: Path
-) -> None:
+) -> tools.VariantCounts:
     """HaplotypeCaller, hard filters and FastaAlternateReferenceMaker."""
     tools.prepare_reference(ref, logs / f"iter{i}.prepare.log")
     vcf = work / f"iter{i}.vcf"
@@ -222,6 +225,7 @@ def _gatk_reference(
         tools.select_snps(ref, filt, snps, cfg.xmx, logs / f"iter{i}.select.log")
         filt = snps
     tools.alternate_reference(ref, filt, raw, cfg.xmx, logs / f"iter{i}.altref.log")
+    return tools.count_variants(filt)
 
 
 def _finalize(
