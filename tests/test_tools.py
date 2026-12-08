@@ -1,3 +1,4 @@
+import gzip
 import os
 import sys
 
@@ -78,12 +79,148 @@ def test_variant_filtration_uses_min_depth_and_no_sor(monkeypatch, tmp_path):
     assert any("FS" in e for e in exprs)
 
 
+SAMPLE_VCF = """\
+##fileformat=VCFv4.2
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO
+segA\t10\t.\tA\tG\t50\tPASS\tDP=20
+segA\t20\t.\tC\tT\t50\t.\tDP=20
+segA\t30\t.\tG\tGTA\t50\tPASS\tDP=20
+segA\t40\t.\tACGT\tA\t50\t.\tDP=20
+segA\t50\t.\tA\tT,G\t50\tPASS\tDP=20
+segA\t60\t.\tA\tC\t10\tDP_filter\tDP=1
+segA\t70\t.\tAT\tA\t10\tFS_filter\tDP=20
+segA\t80\t.\tG\t.\t50\tPASS\tDP=20
+"""
+
+
+def test_count_variants_plain_vcf(tmp_path):
+    vcf = tmp_path / "variants.vcf"
+    vcf.write_text(SAMPLE_VCF)
+    # Passing: 3 SNPs (pos 10, 20, 50) and 2 indels (pos 30 insertion, pos 40 deletion).
+    # Ignored: filtered records (pos 60, 70) and non-variant record (pos 80).
+    assert tools.count_variants(vcf) == tools.VariantCounts(snps=3, indels=2)
+
+
+def test_count_variants_gzipped_vcf(tmp_path):
+    vcf_gz = tmp_path / "variants.vcf.gz"
+    with gzip.open(vcf_gz, "wt", encoding="utf-8") as fh:
+        fh.write(SAMPLE_VCF)
+    assert tools.count_variants(vcf_gz) == tools.VariantCounts(snps=3, indels=2)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n",
+        "",
+    ],
+)
+def test_count_variants_empty_vcf(tmp_path, text):
+    vcf = tmp_path / "empty.vcf"
+    vcf.write_text(text)
+    assert tools.count_variants(vcf) == tools.VariantCounts(snps=0, indels=0)
+
+
+OVERLAPPING_VCF = """\
+##fileformat=VCFv4.2
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO
+segA\t10\t.\tATG\tA\t50\tPASS\tDP=20
+segA\t12\t.\tG\tC\t50\tPASS\tDP=20
+segA\t13\t.\tT\tA\t50\tPASS\tDP=20
+segA\t20\t.\tACG\tA\t10\tDP_filter\tDP=1
+segA\t21\t.\tC\tT\t50\tPASS\tDP=20
+segB\t10\t.\tA\tG\t50\tPASS\tDP=20
+"""
+
+
+def test_count_variants_skips_overlapping_records(tmp_path):
+    vcf = tmp_path / "overlap.vcf"
+    vcf.write_text(OVERLAPPING_VCF)
+    # segA:10 ATG->A spans 10..12 (1 indel) -> segA:12 G->C is skipped.
+    # segA:13 T->A is adjacent, not overlapping (1 SNP).
+    # segA:20 ACG->A is filtered out, so it does not block segA:21 C->T (1 SNP).
+    # segB:10 A->G is on a new contig (1 SNP).
+    assert tools.count_variants(vcf) == tools.VariantCounts(snps=3, indels=1)
+
+
+HEADER = "##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n"
+
+
+def _vcf(tmp_path, *records):
+    vcf = tmp_path / "v.vcf"
+    vcf.write_text(HEADER + "".join("\t".join(r) + "\n" for r in records))
+    return vcf
+
+
+def _rec(pos, ref, alt, flt="PASS", info="."):
+    return ("segA", str(pos), ".", ref, alt, "50", flt, info)
+
+
+# Each case was checked against GATK 4.6.2 FastaAlternateReferenceMaker and
+# bcftools 1.25 consensus: (records, (gatk snps, indels), (bcftools snps, indels)).
+TOOL_CASES = {
+    "mnp": ([_rec(10, "AC", "GT")], (0, 0), (2, 0)),
+    "mnp_one_base_changed": ([_rec(10, "AC", "AT")], (0, 0), (1, 0)),
+    "complex": ([_rec(10, "ATG", "CT")], (0, 0), (0, 1)),
+    "multiallelic_snp": ([_rec(10, "A", "T,G")], (1, 0), (1, 0)),
+    "multiallelic_indel": ([_rec(10, "A", "AT,ATT")], (0, 0), (0, 1)),
+    "mixed": ([_rec(10, "A", "G,AT")], (0, 0), (1, 0)),
+    "spanning_deletion_first": ([_rec(10, "A", "*,G")], (1, 0), (1, 0)),
+    "symbolic_deletion": ([_rec(10, "A", "<DEL>", info="END=12")], (0, 0), (0, 1)),
+    "reference_block": ([_rec(10, "A", "<*>", info="END=12"), _rec(11, "C", "T")], (1, 0), (0, 0)),
+    "filtered": ([_rec(10, "A", "G", flt="LowQual")], (0, 0), (1, 0)),
+    "snp_then_insertion": ([_rec(10, "A", "G"), _rec(10, "A", "AT")], (1, 0), (1, 1)),
+    "insertion_then_snp": ([_rec(10, "A", "AT"), _rec(10, "A", "G")], (0, 1), (0, 1)),
+    "snp_then_deletion": ([_rec(10, "A", "G"), _rec(10, "ACG", "A")], (1, 0), (1, 1)),
+    "deletion_then_deletion_at_last_base": (
+        [_rec(10, "ACG", "A"), _rec(12, "GTT", "G")],
+        (0, 1),
+        (0, 2),
+    ),
+    "deletion_then_snp_at_last_base": ([_rec(10, "ACG", "A"), _rec(12, "G", "T")], (0, 1), (0, 1)),
+    "unapplied_mnp_does_not_block": ([_rec(10, "AC", "GT"), _rec(11, "C", "T")], (1, 0), (2, 0)),
+}
+
+
+@pytest.mark.parametrize("case", TOOL_CASES)
+def test_count_variants_follows_each_tool(tmp_path, case):
+    records, gatk, bcftools = TOOL_CASES[case]
+    vcf = _vcf(tmp_path, *records)
+    assert tools.count_variants(vcf, "gatk") == tools.VariantCounts(*gatk)
+    assert tools.count_variants(vcf, "bcftools") == tools.VariantCounts(*bcftools)
+
+
+def test_count_variants_skips_unreadable_lines(tmp_path, caplog):
+    vcf = tmp_path / "v.vcf"
+    vcf.write_text(HEADER + "segA\t10\t.\tA\tG\t50\tPASS\t.\nsegA\t20\t.\tC\n")
+    with caplog.at_level("WARNING", logger="consiter"):
+        assert tools.count_variants(vcf) == tools.VariantCounts(snps=1, indels=0)
+    assert "Skipping unreadable line 4" in caplog.text
+
+
+def test_count_variants_reads_non_utf8_headers(tmp_path):
+    vcf = tmp_path / "v.vcf"
+    vcf.write_bytes(b"##sample=Jos\xe9\n" + HEADER.encode() + b"segA\t10\t.\tA\tG\t50\tPASS\t.\n")
+    assert tools.count_variants(vcf) == tools.VariantCounts(snps=1, indels=0)
+
+
+def test_count_variants_rejects_an_unknown_tool(tmp_path):
+    with pytest.raises(ValueError, match="unknown consensus tool"):
+        tools.count_variants(_vcf(tmp_path), "freebayes")
+
+
 def test_bcftools_consensus_gates_on_the_call_depth(monkeypatch, tmp_path):
     calls = []
     monkeypatch.setattr(tools, "run", lambda cmd, log, stdout=None: calls.append(cmd))
-    tools.bcftools_consensus(tmp_path / "r.fa", tmp_path / "in.bam", tmp_path / "out.fa", 2, 1,
-                             tmp_path / "bcf.log")  # fmt: skip
+    counted = []
+    monkeypatch.setattr(
+        tools, "count_variants", lambda vcf, tool: counted.append(tool) or tools.VariantCounts(4, 1)
+    )
+    counts = tools.bcftools_consensus(tmp_path / "r.fa", tmp_path / "in.bam", tmp_path / "out.fa",
+                                      2, 1, tmp_path / "bcf.log")  # fmt: skip
 
+    assert counts == tools.VariantCounts(snps=4, indels=1)
+    assert counted == ["bcftools"]
     programs = [(cmd[0], cmd[1]) for cmd in calls]
     assert programs == [
         ("samtools", "faidx"), ("bcftools", "mpileup"), ("bcftools", "call"),
@@ -100,8 +237,10 @@ def test_bcftools_consensus_gates_on_the_call_depth(monkeypatch, tmp_path):
 def test_bcftools_consensus_snps_only(monkeypatch, tmp_path):
     calls = []
     monkeypatch.setattr(tools, "run", lambda cmd, log, stdout=None: calls.append(cmd))
-    tools.bcftools_consensus(tmp_path / "r.fa", tmp_path / "in.bam", tmp_path / "out.fa", 5, 2,
-                             tmp_path / "bcf.log", snps_only=True)  # fmt: skip
+    monkeypatch.setattr(tools, "count_variants", lambda vcf, tool: tools.VariantCounts(2, 0))
+    counts = tools.bcftools_consensus(tmp_path / "r.fa", tmp_path / "in.bam", tmp_path / "out.fa",
+                                      5, 2, tmp_path / "bcf.log", snps_only=True)  # fmt: skip
+    assert counts == tools.VariantCounts(snps=2, indels=0)
     view = next(cmd for cmd in calls if cmd[1] == "view")
     assert view[view.index("-V") + 1] == "indels"
     assert "--ploidy" not in next(cmd for cmd in calls if cmd[1] == "call")  # diploid by default

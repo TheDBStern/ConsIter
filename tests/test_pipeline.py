@@ -16,10 +16,23 @@ METRICS = "## METRICS CLASS\nLIBRARY\tREAD_PAIRS_EXAMINED\tPERCENT_DUPLICATION\n
 class FakeTools:
     """Records calls and fakes outputs; ``rates`` are returned by successive mappings."""
 
-    def __init__(self, monkeypatch, rates, *, consensus=None, duplicates=0.1, low_bases=7):
+    def __init__(
+        self,
+        monkeypatch,
+        rates,
+        *,
+        consensus=None,
+        variant_counts=None,
+        duplicates=0.1,
+        low_bases=7,
+    ):
         self.rates = list(rates)
         self.consensus = list(consensus or [])
         """Sequence written by successive consensus rounds; ``ACGT`` repeats by default."""
+        self.variant_counts = [
+            vc if isinstance(vc, tools.VariantCounts) else tools.VariantCounts(*vc)
+            for vc in (variant_counts or [])
+        ]
         self.duplicates = duplicates
         self.low_bases = low_bases
         self.mapped_refs = []
@@ -41,6 +54,7 @@ class FakeTools:
         mp.setattr(tools, "variant_filtration", self.variant_filtration)
         mp.setattr(tools, "select_snps", self.select_snps)
         mp.setattr(tools, "alternate_reference", self.alternate_reference)
+        mp.setattr(tools, "count_variants", self.count_variants)
         mp.setattr(tools, "bcftools_consensus", self.bcftools_consensus)
         mp.setattr(tools, "mask_fasta", self.mask_fasta)
 
@@ -79,6 +93,13 @@ class FakeTools:
     def _sequence(self):
         return self.consensus.pop(0) if self.consensus else "ACGT"
 
+    def _variant_counts(self):
+        return self.variant_counts.pop(0) if self.variant_counts else tools.VariantCounts(0, 0)
+
+    def count_variants(self, vcf, tool):
+        assert tool == "gatk"  # bcftools_consensus counts its own
+        return self._variant_counts()
+
     def alternate_reference(self, ref, vcf, out, xmx, log):
         # mimic GATK's numbered headers
         n = sum(line.startswith(">") for line in ref.read_text().splitlines())
@@ -90,6 +111,7 @@ class FakeTools:
         names = [line for line in ref.read_text().splitlines() if line.startswith(">")]
         seq = self._sequence()
         out.write_text("".join(f"{name}\n{seq}\n" for name in names))
+        return self._variant_counts()
 
     def mask_fasta(self, ref, bed, out_fasta, log):
         self.masked_with = (ref.name, bed.name)
@@ -199,11 +221,16 @@ def test_the_call_gate_is_separate_from_the_masking_threshold(monkeypatch, cfg):
 
 def test_bcftools_caller(monkeypatch, cfg):
     cfg = Config(**{**cfg.__dict__, "caller": "bcftools", "no_indel": True})
-    fake = FakeTools(monkeypatch, [90.0, 95.0, 95.0], consensus=["ACGA", "ACGG"])
+    fake = FakeTools(
+        monkeypatch, [90.0, 95.0, 95.0], consensus=["ACGA", "ACGG"], variant_counts=[(4, 0), (1, 0)]
+    )
     out = pipeline.run(cfg)
     assert fake.bcftools_calls == [("ref.iter0.fa", 2, 1, True), ("ref.iter1.fa", 2, 1, True)]
     assert fake.called_refs == []  # GATK not used at all
     assert out.consensus.read_text() == ">segA\nACGG\n>segB\nACGG\n"
+    rows = read_tsv(out.iterations_tsv)
+    assert [r["snps_applied"] for r in rows] == ["4", "1", ""]
+    assert [r["indels_applied"] for r in rows] == ["0", "0", ""]
 
 
 def test_no_dedup_keeps_duplicates_and_still_indexes(monkeypatch, cfg):
@@ -245,11 +272,15 @@ def test_no_warning_when_coverage_is_fine(monkeypatch, cfg, caplog):
 
 
 def test_iterations_tsv(monkeypatch, cfg):
-    fake = FakeTools(monkeypatch, [90.0, 95.0, 95.0], consensus=["ACGA", "ACGG"])
+    fake = FakeTools(
+        monkeypatch, [90.0, 95.0, 95.0], consensus=["ACGA", "ACGG"], variant_counts=[(5, 2), (1, 0)]
+    )
     out = pipeline.run(cfg)
     rows = read_tsv(out.iterations_tsv)
     assert [r["iteration"] for r in rows] == ["0", "1", "2"]
     assert [r["alignment_rate"] for r in rows] == ["90.00", "95.00", "95.00"]
+    assert [r["snps_applied"] for r in rows] == ["5", "1", ""]
+    assert [r["indels_applied"] for r in rows] == ["2", "0", ""]
     assert [r["changed"] for r in rows] == ["1", "1", ""]  # no round after the last iteration
     assert [r["stop_reason"] for r in rows] == ["", "", "rate"]
     assert rows[0]["breadth"] == "0.1250"
@@ -257,6 +288,16 @@ def test_iterations_tsv(monkeypatch, cfg):
     assert rows[0]["duplicate_fraction"] == "0.1000"
     assert rows[0]["ref_hash"] != rows[1]["ref_hash"]
     assert fake.mapped_refs  # the fakes really ran
+
+
+def test_logs_applied_snps_and_indels(monkeypatch, cfg, caplog):
+    FakeTools(
+        monkeypatch, [90.0, 95.0, 95.0], consensus=["ACGA", "ACGG"], variant_counts=[(5, 2), (1, 0)]
+    )
+    with caplog.at_level(logging.INFO, logger="consiter"):
+        pipeline.run(cfg)
+    assert "Iteration 0: applied 5 SNPs and 2 indels" in caplog.text
+    assert "Iteration 1: applied 1 SNPs and 0 indels" in caplog.text
 
 
 def test_iterations_tsv_survives_a_failure(monkeypatch, cfg):
