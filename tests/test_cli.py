@@ -27,6 +27,7 @@ def test_short_aliases_and_defaults(inputs):
     assert (cfg.max_iter, cfg.threads, cfg.ploidy, cfg.min_cov, cfg.xmx) == (10, 16, 1, 20, 50)
     assert (cfg.call_min_cov, cfg.caller, cfg.stop) == (2, "gatk", "both")
     assert not cfg.keep_tmp and not cfg.no_indel and not cfg.no_dedup
+    assert cfg.ambig_freq is None
     assert cli.validate(cfg) == []
 
 
@@ -37,11 +38,13 @@ def test_long_options(inputs):
         "--outdir", "out", "--max-iter", "3", "--threads", "4", "--ploidy", "2",
         "--min-cov", "10", "--call-min-cov", "3", "--caller", "bcftools",
         "--stop", "consensus", "--xmx", "8", "--keep-tmp", "--no-indel", "--no-dedup",
+        "--ambig-freq", "0.25",
     ])  # fmt: skip
     assert (cfg.max_iter, cfg.threads, cfg.ploidy, cfg.min_cov, cfg.xmx) == (3, 4, 2, 10, 8)
     assert (cfg.call_min_cov, cfg.caller, cfg.stop) == (3, "bcftools", "consensus")
     assert cfg.outdir == Path("out")
     assert cfg.keep_tmp and cfg.no_indel and cfg.no_dedup
+    assert cfg.ambig_freq == 0.25
 
 
 def test_required_arguments():
@@ -97,3 +100,12 @@ def test_validate_rejects_existing_tmp(inputs):
     cfg = cli.Config(ref=inputs / "ref.fa", name="S1", left=inputs / "R1.fq",
                      right=inputs / "R2.fq", outdir=inputs)  # fmt: skip
     assert any("already exists" in e for e in cli.validate(cfg))
+
+
+@pytest.mark.parametrize(("freq", "ok"), [(0.5, True), (0.01, True), (0.0, False), (0.6, False)])
+def test_validate_ambig_freq(inputs, freq, ok):
+    cfg = cli.Config(ref=inputs / "ref.fa", name="S1", left=inputs / "R1.fq",
+                     right=inputs / "R2.fq", outdir=inputs / "out", ambig_freq=freq)  # fmt: skip
+    errors = cli.validate(cfg)
+    assert (errors == []) == ok
+    assert ok or any("--ambig-freq" in e for e in errors)

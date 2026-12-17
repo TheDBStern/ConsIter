@@ -43,6 +43,7 @@ class FakeTools:
         self.selected_snps = 0
         self.coverage_depths = []
         self.masked_with = None
+        self.pileups = []
         mp = monkeypatch
         mp.setattr(tools, "bowtie2_build", lambda ref, log: None)
         mp.setattr(tools, "bowtie2_map", self.bowtie2_map)
@@ -57,6 +58,7 @@ class FakeTools:
         mp.setattr(tools, "count_variants", self.count_variants)
         mp.setattr(tools, "bcftools_consensus", self.bcftools_consensus)
         mp.setattr(tools, "mask_fasta", self.mask_fasta)
+        mp.setattr(tools, "pileup_ambiguous_sites", self.pileup_ambiguous_sites)
 
     def bowtie2_map(self, ref, left, right, name, threads, out_bam, stats, log):
         self.mapped_refs.append(ref.name)
@@ -115,7 +117,18 @@ class FakeTools:
 
     def mask_fasta(self, ref, bed, out_fasta, log):
         self.masked_with = (ref.name, bed.name)
-        out_fasta.write_text(ref.read_text())
+        # mask the first base of every record
+        out_fasta.write_text(
+            "".join(
+                line if line.startswith(">") else "N" + line[1:]
+                for line in ref.read_text().splitlines(keepends=True)
+            )
+        )
+
+    def pileup_ambiguous_sites(self, ref, bam, min_freq, log):
+        self.pileups.append((ref.name, bam.read_text(), min_freq))
+        # position 0 is masked, so its code must not be written
+        return {"segA": {0: "R", 2: "S"}, "segB": {3: "K"}}
 
 
 @pytest.fixture
@@ -150,9 +163,11 @@ def test_stops_when_rate_does_not_improve(monkeypatch, cfg):
     assert (out.masked_fraction, out.breadth) == (7 / 8, 1 / 8)
     assert out.bam.read_text() == "aligned to ref.iter2.fa"
     assert out.bai.is_file()
-    assert out.consensus.read_text() == ">segA\nACGG\n>segB\nACGG\n"
-    assert out.consensus_sample_name.read_text() == ">S1|segA\nACGG\n>S1|segB\nACGG\n"
+    assert out.consensus.read_text() == ">segA\nNCGG\n>segB\nNCGG\n"
+    assert out.consensus_sample_name.read_text() == ">S1|segA\nNCGG\n>S1|segB\nNCGG\n"
     assert not (cfg.outdir / "tmp").exists()
+    assert fake.pileups == []  # no ambiguity codes unless asked for
+    assert out.ambiguous_bases == 0
 
 
 def test_first_round_always_makes_a_consensus(monkeypatch, cfg):
@@ -178,7 +193,7 @@ def test_stops_at_a_fixed_point_while_the_rate_is_still_rising(monkeypatch, cfg)
     out = pipeline.run(cfg)
     assert fake.mapped_refs == ["ref.iter0.fa", "ref.iter1.fa"]
     assert (out.iterations, out.stop_reason) == (2, "fixed_point")
-    assert out.consensus.read_text() == ">segA\nACGA\n>segB\nACGA\n"
+    assert out.consensus.read_text() == ">segA\nNCGA\n>segB\nNCGA\n"
 
 
 def test_stops_on_a_cycle(monkeypatch, cfg):
@@ -211,6 +226,17 @@ def test_stop_consensus_ignores_a_falling_rate(monkeypatch, cfg):
     assert out.alignment_rates == [90.0, 80.0, 70.0]
 
 
+def test_ambiguity_codes_in_the_final_consensus(monkeypatch, cfg):
+    cfg = Config(**{**cfg.__dict__, "ambig_freq": 0.2})
+    fake = FakeTools(monkeypatch, [90.0, 95.0, 95.0], consensus=["ACGA", "ACGG"])
+    out = pipeline.run(cfg)
+    # counted from the reads mapped to the final consensus, once
+    assert fake.pileups == [("ref.iter2.fa", "aligned to ref.iter2.fa", 0.2)]
+    assert out.consensus.read_text() == ">segA\nNCSG\n>segB\nNCGK\n"
+    assert out.consensus_sample_name.read_text() == ">S1|segA\nNCSG\n>S1|segB\nNCGK\n"
+    assert out.ambiguous_bases == 2
+
+
 def test_the_call_gate_is_separate_from_the_masking_threshold(monkeypatch, cfg):
     cfg = Config(**{**cfg.__dict__, "min_cov": 20, "call_min_cov": 2})
     fake = FakeTools(monkeypatch, [90.0, 90.0], consensus=["ACGA"])
@@ -227,7 +253,7 @@ def test_bcftools_caller(monkeypatch, cfg):
     out = pipeline.run(cfg)
     assert fake.bcftools_calls == [("ref.iter0.fa", 2, 1, True), ("ref.iter1.fa", 2, 1, True)]
     assert fake.called_refs == []  # GATK not used at all
-    assert out.consensus.read_text() == ">segA\nACGG\n>segB\nACGG\n"
+    assert out.consensus.read_text() == ">segA\nNCGG\n>segB\nNCGG\n"
     rows = read_tsv(out.iterations_tsv)
     assert [r["snps_applied"] for r in rows] == ["4", "1", ""]
     assert [r["indels_applied"] for r in rows] == ["0", "0", ""]

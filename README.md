@@ -55,13 +55,16 @@ Run `consiter --help` for all options:
 | `--xmx` | 50 | Maximum Java heap size for GATK, in GB |
 | `--keep-tmp` | off | Keep the working directory `<outdir>/tmp`, including per-step logs. consiter refuses to start if `<outdir>/tmp` already exists |
 | `--no-indel` | off | Only apply SNPs, so the updated reference keeps the original coordinates |
+| `--ambig-freq` | off | Write an IUPAC ambiguity code in the final consensus where two or more bases each reach this fraction of the reads (between 0 and 0.5, e.g. `0.2`) |
 
 By default, insertions and deletions are applied to the updated reference, so its coordinates can differ from the original reference.
+
+With `--ambig-freq F`, positions where more than one base makes up at least a fraction `F` of the reads are written as IUPAC ambiguity codes (e.g. `R` for A/G) in the final consensus. Bases are counted with `samtools mpileup` from the reads mapped to the final consensus (mapping and base quality of at least 20, no BAQ, no depth cap). Only A, C, G and T are counted, so indels do not produce codes, and bases masked for low coverage stay `N`. The iterations themselves always use the majority base. Duplicate removal can shift allele frequencies, so consider `--no-dedup` where the duplicate fraction is high.
 
 This tool only works with **paired-end (PE) reads**.
 
 #### Outputs
-- `<name>.consensus.fa`: updated reference with low-coverage bases masked; sequence names match the input reference.
+- `<name>.consensus.fa`: updated reference with low-coverage bases masked (and ambiguity codes, with `--ambig-freq`); sequence names match the input reference.
 - `<name>.consensus.sample_name.fa`: the same sequences, named `<name>|<reference sequence name>`.
 - `<name>.bt2.rmdup.bam` (and `.bai`): the reads aligned to the updated reference, with duplicates removed unless `--no-dedup` was given (the file name does not change).
 - `<name>.iterations.tsv`: one row per iteration — alignment rate, duplicate fraction, mean depth, coverage breadth at `--min-cov`, bases below `--min-cov`, a hash of the reference, the SNPs and indels applied this round, whether the consensus was changed this round, and why the loop stopped.

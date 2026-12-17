@@ -10,6 +10,7 @@ import subprocess
 
 import pytest
 
+from consiter.ambiguity import IUPAC
 from consiter.tools import missing_programs
 from simulate import mutate, random_seq, simulate_reads, write_fasta
 
@@ -158,3 +159,33 @@ def test_tool_failure_is_reported(dataset, tmp_path):
     assert proc.returncode != 0
     assert "bowtie2" in proc.stderr
     assert (tmp_path / "out" / "tmp").is_dir()
+
+
+def test_ambiguity_codes_for_a_mixed_population(tmp_path):
+    rng = random.Random(7)
+    d = tmp_path / "data"
+    d.mkdir()
+    ref = {"contigA": random_seq(rng, 3000)}
+    major = {"contigA": mutate(rng, ref["contigA"], 10, [])}
+    minor = {"contigA": mutate(rng, major["contigA"], 5, [])}
+    write_fasta(d / "ref.fa", ref)
+    simulate_reads(rng, major, d / "R1.fq", d / "R2.fq", coverage=140)
+    simulate_reads(rng, minor, d / "R1.fq", d / "R2.fq", coverage=60, append=True, prefix="m")
+    # Every simulated pair has the same insert size, so many count as duplicates, and
+    # removing them skews the mix; keep them so the frequencies are the simulated ones.
+    out = tmp_path / "out"
+    run_consiter(d, out, "--no-dedup", "--ambig-freq", "0.15")
+
+    consensus = read_fasta(out / "S1.consensus.fa")["contigA"]
+    expected = "".join(
+        a if a == b else IUPAC[frozenset((a, b))]
+        for a, b in zip(major["contigA"], minor["contigA"], strict=True)
+    )
+    assert sum(c not in "ACGTN" for c in expected) == 5
+    assert matches_outside_mask(consensus, expected)
+    assert consensus.count("N") < 0.05 * len(expected)
+
+    # without the option, the majority base is written
+    run_consiter(d, tmp_path / "plain", "--no-dedup")
+    assert matches_outside_mask(read_fasta(tmp_path / "plain" / "S1.consensus.fa")["contigA"],
+                                major["contigA"])  # fmt: skip

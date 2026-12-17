@@ -12,6 +12,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
+from consiter.ambiguity import ambiguous_sites
 from consiter.fasta import low_coverage_intervals
 
 logger = logging.getLogger("consiter")
@@ -561,3 +562,40 @@ def mask_fasta(ref: Path, bed: Path, out_fasta: Path, log: Path) -> None:
         ["bedtools", "maskfasta", "-fi", ref, "-bed", bed, "-fo", out_fasta],
         log.with_suffix(".maskfasta.log"),
     )
+
+
+def pileup_ambiguous_sites(
+    ref: Path,
+    bam: Path,
+    min_freq: float,
+    log: Path,
+    *,
+    min_mapq: int = 20,
+    min_baseq: int = 20,
+) -> dict[str, dict[int, str]]:
+    """Find the positions of ``ref`` where more than one base reaches ``min_freq`` of
+    the reads in ``bam``, as ``{chrom: {0-based position: IUPAC code}}``.
+
+    Bases are counted by ``samtools mpileup`` without BAQ (which lowers base qualities
+    near indels) or a depth cap. Its output is parsed as it streams, since at high
+    depth it would be far larger than the BAM.
+    """
+    run(["samtools", "faidx", ref], log.with_suffix(".faidx.log"))
+    cmd = [
+        "samtools", "mpileup", "-f", ref, "-B", "-d", "0",
+        "-q", min_mapq, "-Q", min_baseq, bam,
+    ]  # fmt: skip
+    cmd = [str(c) for c in cmd]
+    log.parent.mkdir(parents=True, exist_ok=True)
+    with open(log, "w", encoding="utf-8") as lf:
+        lf.write(f"$ {shlex.join(cmd)}\n")
+        lf.flush()
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=lf, text=True)
+        try:
+            sites = ambiguous_sites(proc.stdout, min_freq)
+        finally:
+            proc.stdout.close()
+            proc.wait()
+    if proc.returncode != 0:
+        raise _fail(cmd, proc.returncode, log)
+    return sites
