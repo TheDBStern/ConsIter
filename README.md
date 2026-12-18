@@ -59,8 +59,6 @@ Run `consiter --help` for all options:
 
 By default, insertions and deletions are applied to the updated reference, so its coordinates can differ from the original reference.
 
-With `--ambig-freq F`, positions where more than one base makes up at least a fraction `F` of the reads are written as IUPAC ambiguity codes (e.g. `R` for A/G) in the final consensus. Reads are counted with `samtools mpileup` from the reads mapped to the final consensus (mapping and base quality of at least 20, no BAQ, no depth cap). The fraction is of all reads covering the position, including reads with a deletion there, but only A, C, G and T can be part of a code, so indels do not produce codes. A position needs at least `max(--min-cov, --call-min-cov)` bases to get a code, and bases masked for low coverage stay `N`. The iterations themselves always use the majority base. Duplicate removal can shift allele frequencies, so consider `--no-dedup` where the duplicate fraction is high.
-
 This tool only works with **paired-end (PE) reads**.
 
 #### Outputs
