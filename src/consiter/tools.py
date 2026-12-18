@@ -568,6 +568,7 @@ def pileup_ambiguous_sites(
     ref: Path,
     bam: Path,
     min_freq: float,
+    min_depth: int,
     log: Path,
     *,
     min_mapq: int = 20,
@@ -575,6 +576,9 @@ def pileup_ambiguous_sites(
 ) -> dict[str, dict[int, str]]:
     """Find the positions of ``ref`` where more than one base reaches ``min_freq`` of
     the reads in ``bam``, as ``{chrom: {0-based position: IUPAC code}}``.
+
+    A position needs ``min_depth`` bases that pass the quality filters to get a code;
+    reads with a deletion there count towards the frequencies' denominator.
 
     Bases are counted by ``samtools mpileup`` without BAQ (which lowers base qualities
     near indels) or a depth cap. Its output is parsed as it streams, since at high
@@ -592,7 +596,7 @@ def pileup_ambiguous_sites(
         lf.flush()
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=lf, text=True)
         try:
-            sites = ambiguous_sites(proc.stdout, min_freq)
+            sites = ambiguous_sites(proc.stdout, min_freq, min_depth)
         finally:
             proc.stdout.close()
             proc.wait()

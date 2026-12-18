@@ -125,8 +125,8 @@ class FakeTools:
             )
         )
 
-    def pileup_ambiguous_sites(self, ref, bam, min_freq, log):
-        self.pileups.append((ref.name, bam.read_text(), min_freq))
+    def pileup_ambiguous_sites(self, ref, bam, min_freq, min_depth, log):
+        self.pileups.append((ref.name, bam.read_text(), min_freq, min_depth))
         # position 0 is masked, so its code must not be written
         return {"segA": {0: "R", 2: "S"}, "segB": {3: "K"}}
 
@@ -231,10 +231,17 @@ def test_ambiguity_codes_in_the_final_consensus(monkeypatch, cfg):
     fake = FakeTools(monkeypatch, [90.0, 95.0, 95.0], consensus=["ACGA", "ACGG"])
     out = pipeline.run(cfg)
     # counted from the reads mapped to the final consensus, once
-    assert fake.pileups == [("ref.iter2.fa", "aligned to ref.iter2.fa", 0.2)]
+    assert fake.pileups == [("ref.iter2.fa", "aligned to ref.iter2.fa", 0.2, 20)]
     assert out.consensus.read_text() == ">segA\nNCSG\n>segB\nNCGK\n"
     assert out.consensus_sample_name.read_text() == ">S1|segA\nNCSG\n>S1|segB\nNCGK\n"
     assert out.ambiguous_bases == 2
+
+
+def test_ambiguity_codes_need_the_calling_depth_when_nothing_is_masked(monkeypatch, cfg):
+    cfg = Config(**{**cfg.__dict__, "ambig_freq": 0.2, "min_cov": 0, "call_min_cov": 3})
+    fake = FakeTools(monkeypatch, [90.0, 90.0])
+    pipeline.run(cfg)
+    assert [p[3] for p in fake.pileups] == [3]
 
 
 def test_the_call_gate_is_separate_from_the_masking_threshold(monkeypatch, cfg):

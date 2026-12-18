@@ -248,8 +248,10 @@ def _finalize(
     final_fa, ambiguous = masked_fa, 0
     if cfg.ambig_freq is not None:
         log.info("Writing ambiguity codes where bases reach %g of the reads", cfg.ambig_freq)
+        # a code is a call, so it needs the calling depth even where nothing is masked
+        min_depth = max(cfg.min_cov, cfg.call_min_cov)
         sites = tools.pileup_ambiguous_sites(
-            ref, bam, cfg.ambig_freq, work / "logs" / "ambiguity.mpileup.log"
+            ref, bam, cfg.ambig_freq, min_depth, work / "logs" / "ambiguity.mpileup.log"
         )
         final_fa = work / "final.ambiguous.fa"
         ambiguous = apply_codes(masked_fa, final_fa, sites)

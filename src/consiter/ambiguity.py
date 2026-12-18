@@ -24,13 +24,14 @@ _EPSILON = 1e-9  # so that 3 of 10 reads passes a threshold of 0.3
 
 
 def pileup_counts(ref_base: str, bases: str) -> dict[str, int]:
-    """Count A, C, G and T in the read-bases column of a ``samtools mpileup`` line.
+    """Count the reads at one position from the read-bases column of ``samtools mpileup``.
 
-    ``.`` and ``,`` are matches to ``ref_base``. Read starts (``^`` and its mapping
-    quality), read ends, indel sequences after a base, deletions (``*``, ``#``) and
-    reference skips (``<``, ``>``) are not counted.
+    Returns counts of ``A``, ``C``, ``G``, ``T`` and ``*`` (a deletion of this base,
+    written ``*`` or ``#``). ``.`` and ``,`` are matches to ``ref_base``. Read starts
+    (``^`` and its mapping quality), read ends, the inserted or deleted sequence after
+    a base, reference skips (``<``, ``>``) and ``N`` are not counted.
     """
-    counts = dict.fromkeys("ACGT", 0)
+    counts = dict.fromkeys("ACGT*", 0)
     ref_base = ref_base.upper()
     i, n = 0, len(bases)
     while i < n:
@@ -46,6 +47,8 @@ def pileup_counts(ref_base: str, bases: str) -> dict[str, int]:
             continue
         if c in ".,":
             c = ref_base
+        elif c == "#":
+            c = "*"
         c = c.upper()
         if c in counts:
             counts[c] += 1
@@ -53,26 +56,35 @@ def pileup_counts(ref_base: str, bases: str) -> dict[str, int]:
     return counts
 
 
-def ambiguity_code(counts: dict[str, int], min_freq: float) -> str | None:
-    """The IUPAC code for the bases that each make up at least ``min_freq`` of
-    ``counts``, or None if fewer than two bases do."""
-    depth = sum(counts.values())
-    if depth == 0:
+def ambiguity_code(counts: dict[str, int], min_freq: float, min_depth: int = 1) -> str | None:
+    """The IUPAC code for the bases that each make up at least ``min_freq`` of the reads
+    in ``counts``, or None if fewer than two bases do.
+
+    Reads with a deletion (``*``) count towards the depth but are never part of the
+    code. Positions with fewer than ``min_depth`` bases (deletions not included) get
+    no code.
+    """
+    bases = {b: counts.get(b, 0) for b in "ACGT"}
+    if sum(bases.values()) < max(min_depth, 1):
         return None
-    alleles = frozenset(b for b, k in counts.items() if k / depth >= min_freq - _EPSILON)
+    depth = sum(counts.values())
+    alleles = frozenset(b for b, k in bases.items() if k / depth >= min_freq - _EPSILON)
     return IUPAC[alleles] if len(alleles) > 1 else None
 
 
-def ambiguous_sites(pileup: Iterable[str], min_freq: float) -> dict[str, dict[int, str]]:
+def ambiguous_sites(
+    pileup: Iterable[str], min_freq: float, min_depth: int = 1
+) -> dict[str, dict[int, str]]:
     """Read ``samtools mpileup`` output and return ``{chrom: {0-based position: code}}``
-    for the positions where more than one base reaches ``min_freq``."""
+    for the positions where more than one base reaches ``min_freq`` (see
+    ``ambiguity_code``)."""
     sites: dict[str, dict[int, str]] = {}
     for line in pileup:
         fields = line.rstrip("\r\n").split("\t")
         if len(fields) < 5:
             continue
         chrom, pos, ref_base, _, bases = fields[:5]
-        code = ambiguity_code(pileup_counts(ref_base, bases), min_freq)
+        code = ambiguity_code(pileup_counts(ref_base, bases), min_freq, min_depth)
         if code is not None:
             sites.setdefault(chrom, {})[int(pos) - 1] = code
     return sites

@@ -4,19 +4,19 @@ from consiter.ambiguity import ambiguity_code, ambiguous_sites, apply_codes, pil
 
 
 def test_pileup_counts_matches_and_mismatches():
-    assert pileup_counts("a", "..,,AaGt") == {"A": 6, "C": 0, "G": 1, "T": 1}
+    assert pileup_counts("a", "..,,AaGtNn") == {"A": 6, "C": 0, "G": 1, "T": 1, "*": 0}
 
 
-def test_pileup_counts_skips_read_marks_indels_and_deletions():
+def test_pileup_counts_skips_read_marks_and_indel_sequences():
     # ^ is followed by a mapping quality that may look like a base or an indel sign;
     # +2CC / -10... are inserted and deleted sequences, not bases at this position.
+    # * and # are reads with this base deleted; < and > are reference skips.
     bases = "^G.^+,$.+2CC,-10ACGTACGTAC*#><T$"
-    assert pileup_counts("A", bases) == {"A": 4, "C": 0, "G": 0, "T": 1}
+    assert pileup_counts("A", bases) == {"A": 4, "C": 0, "G": 0, "T": 1, "*": 2}
 
 
 def test_pileup_counts_of_an_uncovered_position():
-    assert pileup_counts("A", "*") == {"A": 0, "C": 0, "G": 0, "T": 0}
-    assert pileup_counts("A", "") == {"A": 0, "C": 0, "G": 0, "T": 0}
+    assert pileup_counts("A", "") == {"A": 0, "C": 0, "G": 0, "T": 0, "*": 0}
 
 
 @pytest.mark.parametrize(
@@ -30,11 +30,25 @@ def test_pileup_counts_of_an_uncovered_position():
         ({"A": 1, "C": 1, "G": 1, "T": 1}, 0.25, "N"),
         ({"A": 10}, 0.1, None),
         ({}, 0.2, None),
+        ({"*": 5}, 0.2, None),
+        # deletions are part of the depth: G is 15 of 100 reads, not 15 of 60 bases
+        ({"A": 45, "G": 15, "*": 40}, 0.2, None),
+        ({"A": 45, "G": 15, "*": 40}, 0.15, "R"),
+        ({"A": 30, "*": 70}, 0.2, None),  # a deletion is never part of a code
     ],
 )
 def test_ambiguity_code(counts, min_freq, code):
-    counts = {**dict.fromkeys("ACGT", 0), **counts}
+    counts = {**dict.fromkeys("ACGT*", 0), **counts}
     assert ambiguity_code(counts, min_freq) == code
+
+
+def test_ambiguity_code_needs_min_depth_bases():
+    counts = {"A": 1, "C": 0, "G": 1, "T": 0, "*": 0}
+    assert ambiguity_code(counts, 0.2) == "R"
+    assert ambiguity_code(counts, 0.2, min_depth=2) == "R"
+    assert ambiguity_code(counts, 0.2, min_depth=3) is None
+    # deleted reads do not count towards the minimum
+    assert ambiguity_code({**counts, "*": 18}, 0.05, min_depth=20) is None
 
 
 def test_ambiguous_sites_uses_zero_based_positions():
@@ -45,6 +59,7 @@ def test_ambiguous_sites_uses_zero_based_positions():
         "seg2\t2\tG\t0\t*\t*\n",
     ]
     assert ambiguous_sites(pileup, 0.2) == {"seg1": {4: "Y"}, "seg2": {0: "R"}}
+    assert ambiguous_sites(pileup, 0.2, min_depth=5) == {"seg1": {4: "Y"}}
 
 
 def test_apply_codes_across_wrapped_lines(tmp_path):

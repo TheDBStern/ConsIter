@@ -61,9 +61,10 @@ class Config:
     """Only apply SNPs, so the updated reference keeps the original coordinates."""
     ambig_freq: float | None = None
     """Write an IUPAC ambiguity code in the final consensus wherever two or more
-    bases each make up at least this fraction of the reads (e.g. 0.2), instead of
-    the majority base. Between 0 and 0.5; off by default. The iterations still
-    use the majority base."""
+    bases each make up at least this fraction of the reads covering the position
+    (e.g. 0.2), instead of the majority base. Reads with a deletion there count
+    towards the total. Needs max(--min-cov, --call-min-cov) bases of quality 20 or
+    more. Between 0 and 0.5; off by default. The iterations still use the majority base."""
 
 
 def validate(cfg: Config) -> list[str]:
