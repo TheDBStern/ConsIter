@@ -9,6 +9,11 @@ All notable changes to consiter are documented here. The format follows
 ### Added
 - `<name>.iterations.tsv` has `snps_applied` and `indels_applied` columns: the
   SNPs and indels applied to the reference in each iteration. A substitution of several bases counts as one SNP per changed base.
+- `--ambig-freq F` writes an IUPAC ambiguity code in the final consensus wherever two
+  or more bases each make up at least a fraction `F` of the reads covering the
+  position, reads with a deletion included (counted with `samtools mpileup`). A code
+  needs `max(--min-cov, --call-min-cov)` bases of quality 20 or more. Masked bases
+  stay `N`, and the iterations still use the majority base.
 
 ## [0.2.0] - 2026-11-17
 

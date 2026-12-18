@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from consiter import tools
+from consiter.ambiguity import apply_codes
 from consiter.fasta import read_fasta_names, rename_headers, sequence_hash
 
 if TYPE_CHECKING:
@@ -50,6 +51,7 @@ class Outputs:
     masked_fraction: float
     breadth: float
     stop_reason: str
+    ambiguous_bases: int = 0
 
 
 def _copy_reference(src: Path, dest: Path) -> None:
@@ -243,6 +245,17 @@ def _finalize(
     log.info("Masking %d bases with coverage < %d", cov.low_bases, cfg.min_cov)
     masked_fa = work / "final.masked.fa"
     tools.mask_fasta(ref, bed, masked_fa, work / "logs" / "mask.log")
+    final_fa, ambiguous = masked_fa, 0
+    if cfg.ambig_freq is not None:
+        log.info("Writing ambiguity codes where bases reach %g of the reads", cfg.ambig_freq)
+        # a code is a call, so it needs the calling depth even where nothing is masked
+        min_depth = max(cfg.min_cov, cfg.call_min_cov)
+        sites = tools.pileup_ambiguous_sites(
+            ref, bam, cfg.ambig_freq, min_depth, work / "logs" / "ambiguity.mpileup.log"
+        )
+        final_fa = work / "final.ambiguous.fa"
+        ambiguous = apply_codes(masked_fa, final_fa, sites)
+        log.info("Wrote %d ambiguity codes", ambiguous)
 
     out = Outputs(
         consensus=cfg.outdir / f"{cfg.name}.consensus.fa",
@@ -256,9 +269,10 @@ def _finalize(
         masked_fraction=cov.masked_fraction,
         breadth=cov.breadth,
         stop_reason=stop_reason,
+        ambiguous_bases=ambiguous,
     )
-    rename_headers(masked_fa, out.consensus, names)
-    rename_headers(masked_fa, out.consensus_sample_name, names, prefix=cfg.name)
+    rename_headers(final_fa, out.consensus, names)
+    rename_headers(final_fa, out.consensus_sample_name, names, prefix=cfg.name)
     shutil.move(bam, out.bam)
     shutil.move(bam.with_suffix(".bai"), out.bai)
 

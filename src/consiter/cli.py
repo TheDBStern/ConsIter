@@ -59,6 +59,12 @@ class Config:
     """Keep the temporary working directory (<outdir>/tmp)."""
     no_indel: bool = False
     """Only apply SNPs, so the updated reference keeps the original coordinates."""
+    ambig_freq: float | None = None
+    """Write an IUPAC ambiguity code in the final consensus wherever two or more
+    bases each make up at least this fraction of the reads covering the position
+    (e.g. 0.2), instead of the majority base. Reads with a deletion there count
+    towards the total. Needs max(--min-cov, --call-min-cov) bases of quality 20 or
+    more. Between 0 and 0.5; off by default. The iterations still use the majority base."""
 
 
 def validate(cfg: Config) -> list[str]:
@@ -83,6 +89,8 @@ def validate(cfg: Config) -> list[str]:
     for label, value in (("--min-cov", cfg.min_cov), ("--call-min-cov", cfg.call_min_cov)):
         if value < 0:
             errors.append(f"{label} must not be negative (got {value})")
+    if cfg.ambig_freq is not None and not 0 < cfg.ambig_freq <= 0.5:
+        errors.append(f"--ambig-freq must be above 0 and at most 0.5 (got {cfg.ambig_freq})")
     if cfg.caller == "bcftools" and cfg.ploidy > 2:
         errors.append(f"--caller bcftools supports --ploidy 1 or 2 (got {cfg.ploidy})")
     if any(c in cfg.name for c in "/\\| \t"):

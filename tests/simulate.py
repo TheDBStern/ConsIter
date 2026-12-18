@@ -53,9 +53,17 @@ def simulate_reads(
     coverage: int = 100,
     read_len: int = 100,
     insert: int = 300,
+    *,
+    append: bool = False,
+    prefix: str = "r",
 ) -> None:
-    """Write error-free paired reads (FR orientation) uniformly over ``genome``."""
-    with open(left, "w") as l_fh, open(right, "w") as r_fh:
+    """Write error-free paired reads (FR orientation) uniformly over ``genome``.
+
+    With ``append``, reads are added to existing files; give them another ``prefix``
+    so read names stay unique.
+    """
+    mode = "a" if append else "w"
+    with open(left, mode) as l_fh, open(right, mode) as r_fh:
         n = 0
         for seq in genome.values():
             for _ in range(len(seq) * coverage // (2 * read_len)):
@@ -64,6 +72,6 @@ def simulate_reads(
                 r1 = frag[:read_len]
                 r2 = frag[-read_len:].translate(_COMPLEMENT)[::-1]
                 qual = "I" * read_len
-                l_fh.write(f"@r{n}/1\n{r1}\n+\n{qual}\n")
-                r_fh.write(f"@r{n}/2\n{r2}\n+\n{qual}\n")
+                l_fh.write(f"@{prefix}{n}/1\n{r1}\n+\n{qual}\n")
+                r_fh.write(f"@{prefix}{n}/2\n{r2}\n+\n{qual}\n")
                 n += 1
